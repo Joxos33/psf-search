@@ -31,6 +31,9 @@ class WpCliPsfSearchIndex {
 	 * ---
 	 * default: 1024M
 	 * ---
+	 *
+	 * [--restart]
+	 * : Start a new build even if an unfinished one could be resumed.
 	 */
 	public function build( $args, $assocArgs ) {
 		global $psfsearch_wp_cli_indexer_progress, $psfsearch_wp_cli_indexer_progress_value_before;
@@ -38,44 +41,27 @@ class WpCliPsfSearchIndex {
 		$showLogs        = (bool) WP_CLI\Utils\get_flag_value( $assocArgs, 'show-logs', false );
 		$hideProgress    = (bool) WP_CLI\Utils\get_flag_value( $assocArgs, 'hide-progress', false );
 		$disablePallarel = (bool) WP_CLI\Utils\get_flag_value( $assocArgs, 'disable-parallel', false );
+		$restart         = (bool) WP_CLI\Utils\get_flag_value( $assocArgs, 'restart', false );
 
-		add_filter(
-			'psf_search/tnt/indexer_mode',
-			function ( $mode ) {
-				return 'direct';
-			}
-		);
+		$this->acquireBuildLock();
 
-		if ( $disablePallarel && ! defined( 'PSF_SEARCH_PARALLEL_INDEX_BUILD' ) ) {
-			define( 'PSF_SEARCH_PARALLEL_INDEX_BUILD', false );
+		// Resuming a build started with --disable-parallel needs the same tables.
+		$queue = get_option( Builder::DIRECT_QUEUE_OPTION_KEY );
+		if ( ! $restart && is_array( $queue ) && ( $queue['role'] ?? '' ) === 'main' ) {
+			$disablePallarel = true;
 		}
 
-		$memoryLimit = (string) WP_CLI\Utils\get_flag_value( $assocArgs, 'memory-limit', '1024M' );
-		if ( $memoryLimit !== '' ) {
-			ini_set( 'memory_limit', $memoryLimit ); // phpcs:ignore WordPress.PHP.IniSet.memory_limit_Blacklisted
+		$this->setUpDirectRun( $assocArgs, $disablePallarel );
+
+		if ( ! $restart && Builder::getResumableDirectBuild() !== null ) {
+			WP_CLI::log( 'An unfinished build was found; continuing it (use --restart to start over).' );
+			Builder::resumeDirectBuild();
+			$this->reportResult( $showLogs );
+
+			return;
 		}
 
 		WP_CLI::log( sprintf( 'Building the index ... This may take a while. Memory limit: %s', ini_get( 'memory_limit' ) ) );
-
-		// One line per chunk, so a log written in the background shows how far it got.
-		add_action(
-			'psf_search/indexer/direct_chunk_done',
-			function ( $phase, $done, $total ) {
-				WP_CLI::log(
-					sprintf(
-						'%s  %-10s %6d / %d  memory %d MB (peak %d MB)',
-						gmdate( 'H:i:s' ),
-						$phase,
-						$done,
-						$total,
-						round( memory_get_usage( true ) / 1048576 ),
-						round( memory_get_peak_usage( true ) / 1048576 )
-					)
-				);
-			},
-			10,
-			3
-		);
 
 		if ( ! $hideProgress ) {
 			add_action(
@@ -122,6 +108,117 @@ class WpCliPsfSearchIndex {
 			$psfsearch_wp_cli_indexer_progress->finish();
 		}
 
+		$this->reportResult( $showLogs );
+	}
+
+	/**
+	 * Continue an unfinished build, or do nothing. Meant for a scheduled task (cron).
+	 *
+	 * Hosting can stop long processes (on PSF's host, after about an hour). Run this every
+	 * 15 minutes: each run indexes from where the previous one stopped, until the build
+	 * completes. When there is no unfinished build, or another run is busy, it exits.
+	 *
+	 * ## OPTIONS
+	 * [--memory-limit=<size>]
+	 * : PHP memory limit for the run.
+	 * ---
+	 * default: 1024M
+	 * ---
+	 *
+	 * [--show-logs]
+	 * : Show indexer logs.
+	 *
+	 * ## EXAMPLES
+	 *     wp psfsearch index continue
+	 */
+	public function continue( $args, $assocArgs ) {
+		$showLogs = (bool) WP_CLI\Utils\get_flag_value( $assocArgs, 'show-logs', false );
+
+		if ( ! $this->acquireBuildLock( false ) ) {
+			WP_CLI::log( gmdate( 'H:i:s' ) . '  Another index build is running; nothing to do.' );
+
+			return;
+		}
+
+		// A build started with --disable-parallel writes to the main tables; resume it the same way.
+		$queue = get_option( Builder::DIRECT_QUEUE_OPTION_KEY );
+		$this->setUpDirectRun( $assocArgs, is_array( $queue ) && ( $queue['role'] ?? '' ) === 'main' );
+
+		if ( Builder::getResumableDirectBuild() === null ) {
+			WP_CLI::log( gmdate( 'H:i:s' ) . '  No unfinished build; nothing to do.' );
+
+			return;
+		}
+
+		WP_CLI::log( gmdate( 'H:i:s' ) . '  Continuing the unfinished build.' );
+		Builder::resumeDirectBuild();
+		$this->reportResult( $showLogs );
+	}
+
+	/**
+	 * One build at a time. MySQL named locks belong to the connection, so a process the
+	 * host kills releases it automatically.
+	 *
+	 * @param bool $exitIfBusy Stop with an error when another build holds the lock.
+	 *
+	 * @return bool
+	 */
+	private function acquireBuildLock( $exitIfBusy = true ) {
+		global $wpdb;
+
+		$locked = (int) $wpdb->get_var( "SELECT GET_LOCK('psf_search_cli_build', 0)" ) === 1;
+
+		if ( ! $locked && $exitIfBusy ) {
+			WP_CLI::error( 'Another index build is running.' );
+		}
+
+		return $locked;
+	}
+
+	/**
+	 * Direct (one-process) mode, memory limit, and one progress line per chunk.
+	 *
+	 * @param array $assocArgs
+	 * @param bool  $disableParallel
+	 */
+	private function setUpDirectRun( $assocArgs, $disableParallel ) {
+		add_filter(
+			'psf_search/tnt/indexer_mode',
+			function ( $mode ) {
+				return 'direct';
+			}
+		);
+
+		if ( $disableParallel && ! defined( 'PSF_SEARCH_PARALLEL_INDEX_BUILD' ) ) {
+			define( 'PSF_SEARCH_PARALLEL_INDEX_BUILD', false );
+		}
+
+		$memoryLimit = (string) WP_CLI\Utils\get_flag_value( $assocArgs, 'memory-limit', '1024M' );
+		if ( $memoryLimit !== '' ) {
+			ini_set( 'memory_limit', $memoryLimit ); // phpcs:ignore WordPress.PHP.IniSet.memory_limit_Blacklisted
+		}
+
+		add_action(
+			'psf_search/indexer/direct_chunk_done',
+			function ( $phase, $done, $total ) {
+				WP_CLI::log(
+					sprintf(
+						'%s  %-10s %6d / %d  memory %d MB (peak %d MB)',
+						gmdate( 'H:i:s' ),
+						$phase,
+						$done,
+						$total,
+						round( memory_get_usage( true ) / 1048576 ),
+						round( memory_get_peak_usage( true ) / 1048576 )
+					)
+				);
+			},
+			10,
+			3
+		);
+	}
+
+	private function reportResult( $showLogs ) {
 		if ( $showLogs ) {
 			$this->showLogs( Config::getIndexRole() );
 		}

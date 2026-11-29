@@ -34,6 +34,11 @@ class Builder {
 	const TAXONOMY_SET_ITEMS_COUNT           = 10;
 	// Items per committed chunk when building in one process (WP-CLI "direct" mode).
 	const DIRECT_MODE_CHUNK_SIZE             = 250;
+	// Resumable one-process (WP-CLI) builds: the queue is saved once, progress after every chunk.
+	const DIRECT_QUEUE_OPTION_KEY            = 'psf_search_direct_build_queue';
+	const DIRECT_PROGRESS_OPTION_KEY         = 'psf_search_direct_build_progress';
+	// A paused WP-CLI build isn't "stuck" until it has been idle this long.
+	const DIRECT_BUILD_MAX_IDLE              = DAY_IN_SECONDS;
 
 	/**
 	 * @var WpdbMysqlMutex
@@ -330,6 +335,7 @@ class Builder {
 		Helpers::setLock__premium_only( self::INDEXING_PREPARE_PROCESS_EXIST_KEY );
 
 		self::createInfoStruct();
+		self::clearDirectQueue();
 
 		self::log( sprintf( 'Build ID: %s', self::getInfo( 'build_id', Config::getIndexRole() ) ), 'info', 'file' );
 		if ( defined( 'WP_CLI' ) && WP_CLI ) {
@@ -512,26 +518,12 @@ class Builder {
 		// -------------------------------------------
 		if ( Config::isIndexerMode( 'direct' ) ) {
 			// Process in chunks, not one set of the whole catalog: each chunk commits its
-			// own transaction and records progress (and last_action_ts). With one 50k-item
-			// set the build held millions of uncommitted rows, the progress bar never moved,
-			// and the stuck-build watchdog cancelled it after 61 minutes.
-			$readableTotal = count( $toTheQueue['readable'] );
-			$done          = 0;
-			foreach ( array_chunk( $toTheQueue['readable'], self::DIRECT_MODE_CHUNK_SIZE ) as $chunk ) {
-				PSF_SEARCH()->tntsearchMySql->asynchBuildIndexR->task( $chunk );
-				$done += count( $chunk );
-				self::afterDirectChunk( 'readable', $done, $readableTotal );
-			}
+			// own transaction and records progress (and last_action_ts). The queue and a
+			// progress pointer are saved, so a build the host stops can be resumed.
+			self::saveDirectQueue( $toTheQueue );
+			self::runDirectQueue();
 
-			$searchableTotal = array_sum( array_map( 'count', $toTheQueue['searchable'] ) );
-			$done            = 0;
-			foreach ( $toTheQueue['searchable'] as $ids ) {
-				foreach ( array_chunk( $ids, self::DIRECT_MODE_CHUNK_SIZE ) as $chunk ) {
-					PSF_SEARCH()->tntsearchMySql->asynchBuildIndexS->task( $chunk );
-					$done += count( $chunk );
-					self::afterDirectChunk( 'searchable', $done, $searchableTotal );
-				}
-			}
+			return;
 		} else {
 			foreach ( $toTheQueue as $indexer => $data ) {
 				if ( $indexer === 'searchable' ) {
@@ -548,13 +540,7 @@ class Builder {
 		// DISPATCH (for async and sync mode)
 		// COMPLETE (for direct mode)
 		// ----------------------------------------
-		if ( Config::isIndexerMode( 'direct' ) ) {
-			// This condition prevents the build completion from starting when an error previously occurred.
-			if ( self::getInfo( 'status', Config::getIndexRole() ) === 'building' ) {
-				PSF_SEARCH()->tntsearchMySql->asynchBuildIndexR->complete();
-				PSF_SEARCH()->tntsearchMySql->asynchBuildIndexS->complete();
-			}
-		} elseif ( Config::isIndexerMode( 'sync' ) ) {
+		if ( Config::isIndexerMode( 'sync' ) ) {
 			PSF_SEARCH()->tntsearchMySql->asynchBuildIndexR->save();
 			PSF_SEARCH()->tntsearchMySql->asynchBuildIndexS->save();
 
@@ -658,6 +644,199 @@ class Builder {
 		}
 
 		return $wiped;
+	}
+
+	/**
+	 * Save the queue of a one-process build, so it can be resumed.
+	 *
+	 * @param array $toTheQueue [ 'readable' => int[], 'searchable' => int[][] ]
+	 */
+	private static function saveDirectQueue( array $toTheQueue ) {
+		$queue = [
+			'build_id'   => self::getInfo( 'build_id', Config::getIndexRole() ),
+			'role'       => Config::getIndexRole(),
+			'readable'   => array_map( 'intval', $toTheQueue['readable'] ),
+			'searchable' => array_values( array_map(
+				function ( $ids ) {
+					return array_map( 'intval', $ids );
+				},
+				$toTheQueue['searchable']
+			) ),
+		];
+
+		delete_option( self::DIRECT_QUEUE_OPTION_KEY );
+		add_option( self::DIRECT_QUEUE_OPTION_KEY, $queue, '', 'no' );
+		self::saveDirectProgress( 0, 0, $queue['build_id'], $queue['role'] );
+	}
+
+	private static function saveDirectProgress( int $readableDone, int $searchableDone, string $buildId = '', string $role = '' ) {
+		$previous = get_option( self::DIRECT_PROGRESS_OPTION_KEY );
+
+		update_option(
+			self::DIRECT_PROGRESS_OPTION_KEY,
+			[
+				'readable'   => $readableDone,
+				'searchable' => $searchableDone,
+				'ts'         => time(),
+				// Kept here too, so a cheap check doesn't have to load the (large) queue.
+				'build_id'   => $buildId !== '' ? $buildId : ( $previous['build_id'] ?? '' ),
+				'role'       => $role !== '' ? $role : ( $previous['role'] ?? '' ),
+			],
+			false
+		);
+	}
+
+	/**
+	 * Is there an unfinished one-process build of the current build ID? Reads only the small progress option.
+	 */
+	public static function hasResumableDirectBuild(): bool {
+		$progress = get_option( self::DIRECT_PROGRESS_OPTION_KEY );
+		if ( ! is_array( $progress ) || empty( $progress['build_id'] ) || empty( $progress['role'] ) ) {
+			return false;
+		}
+
+		return self::getInfo( 'build_id', $progress['role'] ) === $progress['build_id']
+			&& self::getInfo( 'status', $progress['role'] ) === 'building';
+	}
+
+	public static function clearDirectQueue() {
+		delete_option( self::DIRECT_QUEUE_OPTION_KEY );
+		delete_option( self::DIRECT_PROGRESS_OPTION_KEY );
+	}
+
+	/**
+	 * The saved queue of an unfinished one-process build that belongs to the current build, if any.
+	 *
+	 * @return array|null
+	 */
+	public static function getResumableDirectBuild() {
+		$queue = get_option( self::DIRECT_QUEUE_OPTION_KEY );
+		if ( ! is_array( $queue ) || empty( $queue['build_id'] ) || empty( $queue['role'] ) ) {
+			return null;
+		}
+
+		if ( self::getInfo( 'build_id', $queue['role'] ) !== $queue['build_id'] ) {
+			return null;
+		}
+
+		if ( self::getInfo( 'status', $queue['role'] ) !== 'building' ) {
+			return null;
+		}
+
+		$progress = get_option( self::DIRECT_PROGRESS_OPTION_KEY );
+		$queue['progress'] = is_array( $progress ) ? $progress : [
+			'readable'   => 0,
+			'searchable' => 0,
+			'ts'         => 0,
+		];
+
+		return $queue;
+	}
+
+	/**
+	 * Continue an unfinished one-process build from its last saved chunk.
+	 *
+	 * The chunk that was running when the process stopped may have been committed
+	 * before its progress was saved, so its rows are removed and it is indexed again.
+	 *
+	 * @return bool False when there is nothing to resume.
+	 */
+	public static function resumeDirectBuild(): bool {
+		global $wpdb;
+
+		$queue = self::getResumableDirectBuild();
+		if ( $queue === null ) {
+			return false;
+		}
+
+		if ( Config::getIndexRole() !== $queue['role'] ) {
+			self::log( sprintf( '[Indexer] Cannot resume: the saved build uses the "%s" tables, this run uses "%s".', $queue['role'], Config::getIndexRole() ), 'error', 'both' );
+
+			return false;
+		}
+
+		$suffix = $queue['role'] === 'tmp' ? '_tmp' : '';
+		$rDone  = (int) $queue['progress']['readable'];
+		$sDone  = (int) $queue['progress']['searchable'];
+
+		self::log( sprintf( '[Indexer] Resuming build %s: readable %d/%d, searchable %d', $queue['build_id'], $rDone, count( $queue['readable'] ), $sDone ) );
+		self::addInfo( 'last_action_ts', time() );
+
+		if ( $rDone < count( $queue['readable'] ) ) {
+			$next   = array_slice( $queue['readable'], $rDone, self::DIRECT_MODE_CHUNK_SIZE );
+			$table  = $wpdb->psf_search_index . $suffix;
+			$column = 'post_id';
+		} else {
+			$flat   = empty( $queue['searchable'] ) ? [] : array_merge( ...array_values( $queue['searchable'] ) );
+			$next   = array_slice( $flat, $sDone, self::DIRECT_MODE_CHUNK_SIZE );
+			$table  = $wpdb->psf_search_si_doclist . $suffix;
+			$column = 'doc_id';
+		}
+
+		if ( ! empty( $next ) ) {
+			//phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			$wpdb->query( "DELETE FROM $table WHERE $column IN (" . implode( ',', array_map( 'intval', $next ) ) . ')' );
+		}
+
+		self::runDirectQueue();
+
+		return true;
+	}
+
+	/**
+	 * Index the saved queue from the saved position, then complete the build.
+	 */
+	private static function runDirectQueue() {
+		$queue = self::getResumableDirectBuild();
+		if ( $queue === null ) {
+			return;
+		}
+
+		$rDone = (int) $queue['progress']['readable'];
+		$sDone = (int) $queue['progress']['searchable'];
+
+		// Readable index
+		$readableTotal = count( $queue['readable'] );
+		foreach ( array_chunk( array_slice( $queue['readable'], $rDone ), self::DIRECT_MODE_CHUNK_SIZE ) as $chunk ) {
+			PSF_SEARCH()->tntsearchMySql->asynchBuildIndexR->task( $chunk );
+			if ( self::getInfo( 'status', Config::getIndexRole() ) !== 'building' ) {
+				return;
+			}
+			$rDone += count( $chunk );
+			self::saveDirectProgress( $rDone, $sDone );
+			self::afterDirectChunk( 'readable', $rDone, $readableTotal );
+		}
+
+		// Searchable index: the lists are indexed one after another; the position counts across them.
+		$searchableTotal = array_sum( array_map( 'count', $queue['searchable'] ) );
+		$offset          = 0;
+		foreach ( $queue['searchable'] as $ids ) {
+			$count = count( $ids );
+			if ( $offset + $count <= $sDone ) {
+				$offset += $count;
+				continue;
+			}
+
+			$ids = array_slice( $ids, max( 0, $sDone - $offset ) );
+			foreach ( array_chunk( $ids, self::DIRECT_MODE_CHUNK_SIZE ) as $chunk ) {
+				PSF_SEARCH()->tntsearchMySql->asynchBuildIndexS->task( $chunk );
+				if ( self::getInfo( 'status', Config::getIndexRole() ) !== 'building' ) {
+					return;
+				}
+				$sDone += count( $chunk );
+				self::saveDirectProgress( $rDone, $sDone );
+				self::afterDirectChunk( 'searchable', $sDone, $searchableTotal );
+			}
+			$offset += $count;
+		}
+
+		// This condition prevents the build completion from starting when an error previously occurred.
+		if ( self::getInfo( 'status', Config::getIndexRole() ) === 'building' ) {
+			PSF_SEARCH()->tntsearchMySql->asynchBuildIndexR->complete();
+			PSF_SEARCH()->tntsearchMySql->asynchBuildIndexS->complete();
+		}
+
+		self::clearDirectQueue();
 	}
 
 	/**
@@ -1459,6 +1638,12 @@ class Builder {
 
 		if ( $forceMaxNoActionTime > 0 ) {
 			$maxNoActionTime = $forceMaxNoActionTime;
+		}
+
+		// A WP-CLI build the host stopped waits for the next run (scheduled task) to resume it.
+		// Don't cancel it, and wipe its progress, just because it has been idle for an hour.
+		if ( self::hasResumableDirectBuild() ) {
+			$maxNoActionTime = max( $maxNoActionTime, self::DIRECT_BUILD_MAX_IDLE );
 		}
 
 		return in_array( $status, [ 'building', 'preparing' ] ) && $diff >= $maxNoActionTime;

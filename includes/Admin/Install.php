@@ -323,7 +323,7 @@ class Install {
 		$versionsWithoutIndexChanges = [
 			[
 				'min' => '0.1.0',
-				'max' => '0.4.99',
+				'max' => '0.5.99',
 			],
 		];
 
